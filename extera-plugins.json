@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "Chat Export + AI",
+  "description": "Local Telegram chat exports for exteraGram.",
+  "homepage": "https://github.com/Delliaf/exteraGram-chat-export-ai",
+  "plugins": [
+    {
+      "id": "chat_export_ai",
+      "name": "Chat Export + AI",
+      "description": "Локальный экспорт чатов, каналов и тем: период, фильтры, HTML, JSON, Markdown, TXT и вложения.",
+      "author": "Chat Export AI (community)",
+      "version": "2.0.1",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": [
+        "chats",
+        "tools"
+      ],
+      "file": "chat_export_ai.plugin",
+      "sha256": "52c91875f688edfd8cd7bddf4b33f91368edebd71cfbc921628ddb410eab4e71",
+      "size": 67055
+    }
+  ]
+}

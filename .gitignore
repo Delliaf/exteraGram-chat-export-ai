@@ -2,3 +2,10 @@ __pycache__/
 *.py[cod]
 *.sqlite*
 *.zip
+*.db
+*.db-*
+*.log
+.env
+.env.*
+ChatExport_*
+SHA256SUMS.txt

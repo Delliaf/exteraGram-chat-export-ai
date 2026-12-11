@@ -24,7 +24,7 @@ __id__ = "chat_export_ai"
 __name__ = "Chat Export + AI"
 __description__ = "Локальный экспорт чатов, каналов и тем: период, фильтры, HTML, JSON, Markdown, TXT и вложения."
 __author__ = "Chat Export AI (community)"
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -40,6 +40,14 @@ TYPE_LABELS = ("Фото", "Изображения-файлы", "Видео", "�
 
 class Paused(Exception):
     pass
+
+def put_pending_value(values, key, value, box_integer):
+    """Select the boxed Java Integer overload, with a decimal string fallback."""
+    try:
+        values.put(key, box_integer(value))
+    except TypeError:
+        # AOSP ContentValues.getAsInteger also accepts a decimal string.
+        values.put(key, str(value))
 
 def field(o, name, default=None):
     try:
@@ -275,8 +283,11 @@ def save_media(account,m,r,o,folder,stop):
     if kind not in TYPES: return 'unsupported'
     if kind not in o['media_types']: return 'filtered'
     if stop.is_set(): raise Paused()
-    from org.telegram.messenger import FileLoader, ImageLocation
-    loader=FileLoader.getInstance(account)
+    try:
+        from org.telegram.messenger import FileLoader, ImageLocation
+        loader=FileLoader.getInstance(account)
+    except Exception as e:
+        med["error"]=txt(e)[:250]; return "download_error"
     raw=field(m,'media'); doc=field(raw,'document'); ph=field(raw,'photo'); sz=photo_size(ph)
     if doc is not None and 'Empty' in cls(doc): doc=None
     if doc is None and sz is None: return 'unsupported'
@@ -605,7 +616,9 @@ class ChatExportAIPlugin(BasePlugin):
                 req.channel=get_messages_controller(ctx['account']).getInputChannel(jlong(-ctx['dialog']))
             else: req.peer=peer
             req.offset_date,req.offset_id,req.offset_topic=cursor; req.limit=100
-            resp=self._request(req,ctx['account']); page=seq(field(resp,'topics'))
+            resp=self._request(req,ctx['account'])
+            if field(resp,'topics') is None: raise RuntimeError('Неожиданный формат списка тем: '+cls(resp))
+            page=seq(field(resp,'topics'))
             if not page: break
             dates={num(field(m,'id')):num(field(m,'date')) for m in seq(field(resp,'messages'))}
             for t in page:
@@ -875,13 +888,14 @@ class ChatExportAIPlugin(BasePlugin):
             with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=3,allowZip64=True) as z:
                 for name in files: self._zip_entry(z,folder,name,False)
                 for r in rows():
-                    rel=r.get('media',{}).get('file')
-                    if rel: self._zip_entry(z,folder,rel,True)
+                    med=r.get('media',{}); rel=med.get('file')
+                    if rel: self._zip_entry(z,folder,rel,True,med.get('saved_size',0))
         self._check(); return path,mime
 
-    def _zip_entry(self,z,folder,rel,media):
+    def _zip_entry(self,z,folder,rel,media,expected=0):
         self._check(); path=os.path.realpath(os.path.join(folder,rel))
         if os.path.commonpath([path,os.path.realpath(folder)])!=os.path.realpath(folder) or not os.path.isfile(path): raise IOError('Отсутствует файл архива: '+rel)
+        if expected and os.path.getsize(path)!=expected: raise IOError('Размер вложения изменился: '+rel)
         zi=zipfile.ZipInfo.from_file(path,rel); zi.compress_type=zipfile.ZIP_STORED if media else zipfile.ZIP_DEFLATED
         with open(path,'rb') as src,z.open(zi,'w',force_zip64=os.path.getsize(path)>=2**31) as out:
             while True:
@@ -900,27 +914,24 @@ class ChatExportAIPlugin(BasePlugin):
         from android.provider import MediaStore
         from android.net import Uri
         from java import jint,jarray,jbyte
-        from java.lang import Integer
+        from java.lang import Integer, String
         resolver=app.getContentResolver()
         # Remove only a previous pending row created by this exact job.
         pending=state(db,'pending_uri')
         if pending:
             old=Uri.parse(pending)
             # Never delete a row which may have already been published during a crash.
-            cursor=resolver.query(old,jarray('Ljava/lang/String;')([MediaStore.MediaColumns.IS_PENDING]),None,None,None)
+            cursor=resolver.query(old,jarray(String)([MediaStore.MediaColumns.IS_PENDING]),None,None,None)
             if cursor is not None:
                 try:
                     if cursor.moveToFirst():
                         if cursor.getInt(0)==1: resolver.delete(old,None,None)
                         else:
-                            put(db,'pending_uri',''); put(db,'published_name',state(db,'pending_name',name)); db.commit(); return old
+                            put(db,'pending_uri',''); put(db,'published_name',state(db,'pending_name',name)); put(db,'published','1'); db.commit(); return old
                 finally: cursor.close()
             put(db,'pending_uri',''); db.commit()
         def pending_value(values,n):
-            try: values.put(MediaStore.MediaColumns.IS_PENDING,Integer(jint(n)))
-            except TypeError:
-                # AOSP ContentValues.getAsInteger converts a decimal String; avoid ambiguous boxed overloads.
-                values.put(MediaStore.MediaColumns.IS_PENDING,str(n))
+            put_pending_value(values,MediaStore.MediaColumns.IS_PENDING,n,lambda v:Integer(jint(v)))
         values=ContentValues(); values.put(MediaStore.MediaColumns.DISPLAY_NAME,name); values.put(MediaStore.MediaColumns.MIME_TYPE,mime); values.put(MediaStore.MediaColumns.RELATIVE_PATH,'Download/ChatExports/'); pending_value(values,1)
         uri=resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
         if uri is None: raise IOError('MediaStore не создал файл')
@@ -942,7 +953,7 @@ class ChatExportAIPlugin(BasePlugin):
             try: resolver.delete(uri,None,None); put(db,'pending_uri',''); db.commit()
             except Exception: pass
             raise
-        put(db,'pending_uri',''); put(db,'published_name',name); db.commit(); return uri
+        put(db,'pending_uri',''); put(db,'published_name',name); put(db,'published','1'); db.commit(); return uri
 
     def _finish(self,count,counts,name,uri,mime,legacy=False):
         saved=counts.get('saved',0); missing=sum(v for k,v in counts.items() if k in ('timeout','download_error','copy_error','retry_error','not_downloaded','unavailable','media_changed'))

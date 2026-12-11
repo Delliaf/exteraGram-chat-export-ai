@@ -75,4 +75,32 @@ class Tests(unittest.TestCase):
         r={'id':1,'date':1700000000,'from':'u10','text':'x','media':{'type':'file','file':'media/1_test.bin','export_file_status':'saved'}}; db.execute('INSERT INTO messages VALUES (?,?,?,?,?)',(1,r['date'],'u10','x',p.compact(r))); db.commit(); path,_=self.f._render(db,folder,self.ctx,[],2,options()); db.close()
         with zipfile.ZipFile(path) as z: self.assertEqual(z.read('media/1_test.bin'),b'abcd'); self.assertIsNone(z.testzip())
 
+    def test_pending_boxed_and_fallback(self):
+        class Values:
+            def __init__(self, fail=False): self.fail=fail; self.calls=[]
+            def put(self,key,value):
+                if self.fail and not isinstance(value,str): raise TypeError('ambiguous')
+                self.calls.append((key,value))
+        for n in (0,1):
+            values=Values(); p.put_pending_value(values,'is_pending',n,lambda x:('Integer',x))
+            self.assertEqual(values.calls,[('is_pending',('Integer',n))])
+            values=Values(True); p.put_pending_value(values,'is_pending',n,lambda x:('Integer',x))
+            self.assertEqual(values.calls,[('is_pending',str(n))])
+    def test_zip_detects_changed_media_size(self):
+        folder=self.tmp.name
+        Path(folder,'file.bin').write_bytes(b'abc')
+        with zipfile.ZipFile(Path(folder,'test.zip'),'w') as z:
+            with self.assertRaises(IOError):
+                self.f._zip_entry(z,folder,'file.bin',True,4)
+            self.f._zip_entry(z,folder,'file.bin',True,3)
+    def test_media_loader_missing(self):
+        r={'id':1,'media':{'type':'file'}}
+        self.assertEqual(p.save_media(0,msg(1),r,options(media=2),self.tmp.name,threading.Event()),'download_error')
+    def test_archive_rejects_path_outside_workspace(self):
+        folder=Path(self.tmp.name,'nested'); folder.mkdir()
+        Path(self.tmp.name,'outside.bin').write_bytes(b'x')
+        with zipfile.ZipFile(folder/'test.zip','w') as z:
+            with self.assertRaises(IOError):
+                self.f._zip_entry(z,str(folder),'../outside.bin',True)
+
 if __name__=='__main__': unittest.main(verbosity=2)
