@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon-256.png" width="144" alt="Chat Export + AI icon">
+
 # Chat Export + AI
 
 **Local Telegram history export for exteraGram and compatible Android clients**
@@ -78,6 +80,10 @@ See [format and status reference](docs/formats.md) and [troubleshooting](docs/tr
 - Android 10+ uses MediaStore; older Android versions use the public Downloads directory and may need storage permissions.
 - Other Telegram forks, including AyuGram, may expose different Java APIs. Report build-specific issues with sanitized logs.
 - Secret chats, protected content and self-destructing messages are intentionally excluded. Telegram access restrictions, deleted messages and unavailable media can make exports incomplete.
+
+## Maintenance
+
+[Automated upstream checks](docs/maintenance.md) track SDK and client changes and run regression tests.
 
 ## Development
 

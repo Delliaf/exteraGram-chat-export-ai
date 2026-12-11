@@ -1,0 +1,22 @@
+{
+  "AyuGram APK post": "65",
+  "AyuGram public source": "7013145676d36d82ee13c02a89f72097b7490dcd",
+  "exteraGram Android sources": "b4d852f48f2734a0bee1a74a0939be621612262a",
+  "exteraGram SDK builds": "6ef03db2e63d86bba82eb27bf27eb2b34bba7f68",
+  "exteraGram SDK source": {
+    "_sdk_version.py": "3ee35a3c96798cc1b599684119b5632475d5976a",
+    "android_utils.py": "2b24417d03a748f902e2df78983e7a809377ba74",
+    "base_plugin.py": "ba232c0f88339d27897fa8db26cb61dd41f4ceea",
+    "client_utils.py": "0c01bbeffaaa3df366f93984bf488ca421953337",
+    "dev_server.py": "9073d106126ded483a707befc2c565f018267181",
+    "elyxcore": "a7936b6a40ad29af74c57eabc68da3b8ee032d19",
+    "extera_utils": "d931f03978fce939f6178401937eb550f8ab30ef",
+    "file_utils.py": "3bd2398b89fafc7f808b32c45ca85d92fc5ec289",
+    "hook_utils.py": "d0af0483034378d5b93e869af7d0929fd1b89eee",
+    "intents.py": "3c88b424ed51a85963ea315ea36ca9b172910494",
+    "log_utils.py": "8a2a767e4fb52080f4ebbf123002f652d2bdf07e",
+    "markdown_utils.py": "ce32856b093c3e875393bd8d83076fa34f08aa93",
+    "plugin_settings.py": "8d488c994a8035f8d0d6d5e6f10b9af6eda4acdc",
+    "ui": "f820175da3865d28b0313e63078e397c605f6d34"
+  }
+}

@@ -9,3 +9,5 @@ __pycache__/
 .env.*
 ChatExport_*
 SHA256SUMS.txt
+compat-report.json
+compat-issue.md

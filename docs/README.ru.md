@@ -1,3 +1,5 @@
+<p align="center"><img src="../assets/icon-256.png" width="144" alt="Chat Export + AI"></p>
+
 # Chat Export + AI
 
 Локальный экспорт истории Telegram для exteraGram и совместимых Android-клиентов. Интерфейс плагина на русском. Плагин не передаёт архивы в сторонние сервисы и не подключается к AI API.
