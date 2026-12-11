@@ -92,7 +92,7 @@ def main():
              *["- " + key for key in changed], "",
              "Review the upstream API diff and run on-device smoke tests before changing compatibility metadata.",
              "Source changes alone do not prove an incompatibility.", "",
-             "Details: see the compatibility workflow run and its JSON artifact."]
+             "Details: compare the upstream sources against scripts/upstream-baseline.json in the repository."]
     Path("compat-issue.md").write_text("\n".join(lines) + "\n")
     print("Changed sources:", ", ".join(changed) or "none")
     # An upstream change is a review signal; network/parser errors fail the run.
