@@ -1,0 +1,1018 @@
+"""Local, user-initiated export of a single accessible Telegram chat.
+No external services, no secret chats, no protected or self-destructing media.
+"""
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import traceback
+import zipfile
+from collections import Counter
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from ui.settings import Header, Switch, Selector, Input, Divider
+from client_utils import send_request, get_last_fragment, get_messages_controller
+from android_utils import run_on_ui_thread, log
+
+__id__ = "chat_export_ai"
+__name__ = "Chat Export + AI"
+__description__ = "Локальный экспорт чатов, каналов и тем: период, фильтры, HTML, JSON, Markdown, TXT и вложения."
+__author__ = "Chat Export AI (community)"
+__version__ = "2.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["chats", "tools"]
+
+MENU_ID = "chat_export_ai_chat_menu"
+PAGE = 100
+FORMATS = ["AI Markdown (.md)", "HTML + JSON (.zip)", "HTML + JSON + AI + TXT (.zip)", "JSON (.json)", "Текст (.txt)", "HTML (.html)"]
+MEDIA_MODES = ["Только метаданные", "Копировать скачанное", "Скачать доступное"]
+LIMITS = [0, 1000, 5000, 20000]
+TYPES = ("photo", "image", "video", "round_video", "voice", "audio", "file", "sticker", "animation")
+TYPE_LABELS = ("Фото", "Изображения-файлы", "Видео", "Видеокружки", "Голосовые", "Аудио", "Документы", "Стикеры", "GIF / анимация")
+
+class Paused(Exception):
+    pass
+
+def field(o, name, default=None):
+    try:
+        v = getattr(o, name)
+        return default if v is None else v
+    except Exception:
+        return default
+
+def num(v, default=0):
+    try: return int(v)
+    except Exception: return default
+
+def txt(v):
+    try: return str(v) if v is not None else ""
+    except Exception: return ""
+
+def seq(v):
+    if v is None: return []
+    try: return list(v)
+    except Exception:
+        try: return [v.get(i) for i in range(int(v.size()))]
+        except Exception: return []
+
+def cls(v):
+    if v is None: return ""
+    try: return str(v.getClass().getSimpleName())
+    except Exception: return type(v).__name__
+
+def invoke(o, method, *args):
+    try: return getattr(o, method)(*args)
+    except Exception: return None
+
+def peer_key(p):
+    for key, prefix in (("user_id", "u"), ("channel_id", "c"), ("chat_id", "c")):
+        v = num(field(p, key))
+        if v: return prefix + str(v)
+    return ""
+
+def user_name(u):
+    return " ".join(filter(None, (txt(field(u, "first_name")), txt(field(u, "last_name"))))).strip() or txt(field(u, "username")) or ("User " + txt(field(u, "id")))
+
+def safe_name(v):
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', txt(v)).strip(' .')[:100] or 'file'
+
+def compact(v):
+    return json.dumps(v, ensure_ascii=False, separators=(',', ':'))
+
+def iso(t):
+    return dt.datetime.fromtimestamp(num(t), tz=dt.timezone.utc).isoformat(timespec='seconds')
+
+def day_boundary(value, end=False):
+    """Explicit UTC calendar dates, end day inclusive."""
+    s = txt(value).strip()
+    if not s: return 0
+    d = dt.date.fromisoformat(s)
+    if end: d += dt.timedelta(days=1)
+    return int(dt.datetime.combine(d, dt.time(), dt.timezone.utc).timestamp())
+
+def integer_setting(value, label, lo=0, hi=2**31-1):
+    s = txt(value).strip()
+    if not s: return lo
+    if not re.fullmatch(r'[0-9]+', s): raise ValueError(label + ': введите целое число')
+    n = int(s)
+    if not lo <= n <= hi: raise ValueError('%s: допустимо %s–%s' % (label, lo, hi))
+    return n
+
+def photo_size(photo):
+    sizes = [s for s in seq(field(photo, 'sizes')) if field(s, 'location') is not None and not any(x in cls(s) for x in ('Stripped','Path','Empty'))]
+    return max(sizes, key=lambda s: (num(field(s,'w'))*num(field(s,'h')), num(field(s,'size'))), default=None)
+
+def expected_size(doc, sz):
+    if doc is not None: return num(field(doc,'size'))
+    if sz is None: return 0
+    sizes = [num(x) for x in seq(field(sz,'sizes'))]
+    data=field(sz,'bytes')
+    return max(sizes, default=0) or num(field(sz,'size')) or (len(data) if data is not None else 0)
+
+def media_meta(m):
+    med = field(m, 'media')
+    if med is None or 'Empty' in cls(med): return None
+    if num(field(med,'ttl_seconds')) > 0 or bool(field(med,'view_once',False)):
+        return {'type':'ephemeral','export_file_status':'restricted'}
+    doc, ph = field(med,'document'), field(med,'photo')
+    if doc is not None and 'Empty' not in cls(doc):
+        mime = txt(field(doc,'mime_type'))
+        d = {'type':'file','mime':mime,'name':'','size':num(field(doc,'size')),'telegram_document_id':txt(field(doc,'id'))}
+        attrs = seq(field(doc,'attributes'))
+        ac = {cls(a):a for a in attrs}
+        for k,a in ac.items():
+            if 'Filename' in k: d['name'] = txt(field(a,'file_name'))
+            for f in ('duration','w','h','title','performer'):
+                val = field(a,f)
+                if val is not None and val != '': d[f] = txt(val) if f in ('title','performer') else num(val)
+        if any('Sticker' in k or 'CustomEmoji' in k for k in ac): d['type']='sticker'
+        elif any('Animated' in k for k in ac): d['type']='animation'
+        elif any('Audio' in k for k in ac):
+            d['type']='voice' if any(bool(field(a,'voice',False)) for k,a in ac.items() if 'Audio' in k) else 'audio'
+        elif any('Video' in k for k in ac) or mime.startswith('video/'):
+            d['type']='round_video' if any(bool(field(a,'round_message',False)) for k,a in ac.items() if 'Video' in k) else 'video'
+        elif mime.startswith('image/'): d['type']='image'
+        elif mime.startswith('audio/'): d['type']='audio'
+        return d
+    if ph is not None and 'Empty' not in cls(ph):
+        sz=photo_size(ph)
+        return {'type':'photo','telegram_photo_id':txt(field(ph,'id')),'size':expected_size(None,sz),'w':num(field(sz,'w')),'h':num(field(sz,'h'))}
+    for k,t in (('poll','poll'),('geo','location'),('venue','venue'),('contact','contact'),('webpage','webpage'),('game','game'),('invoice','invoice'),('paid_media','paid_media')):
+        v=field(med,k)
+        if v is not None:
+            d={'type':t}
+            if t=='webpage':
+                for f in ('url','title','description','site_name'):
+                    if field(v,f): d[f]=txt(field(v,f))
+            if t=='poll':
+                def rich(x): return txt(field(x,'text',x))
+                d['question']=rich(field(v,'question'))
+                d['answers']=[rich(field(a,'text')) for a in seq(field(v,'answers'))]
+            return d
+    return {'type':cls(med).replace('TL_messageMedia','').lower() or 'media'}
+
+def topic_of(m, known):
+    if 'TopicCreate' in cls(field(m,'action')): return num(field(m,'id'),1)
+    rep=field(m,'reply_to')
+    top=num(field(rep,'reply_to_top_id'))
+    direct=num(field(rep,'reply_to_msg_id'))
+    forum_flag=field(rep,'forum_topic',None)
+    if forum_flag is not None:
+        return (top or direct or 1) if bool(forum_flag) else 1
+    if top>1 and top in known: return top
+    if direct>1 and direct in known: return direct
+    return 1
+
+def parse_message(m, me, dialog, forum=False, known=(), forced=0):
+    mid=num(field(m,'id'))
+    if mid<=0 or 'MessageEmpty' in cls(m) or bool(field(m,'noforwards',False)) or num(field(m,'ttl_period'))>0: return None
+    med=media_meta(m)
+    if med and med['type']=='ephemeral': return None
+    sender=peer_key(field(m,'from_id')) or ('u'+str(me) if field(m,'out',False) else ('u' if dialog>0 else 'c')+str(abs(dialog)))
+    author=txt(field(m,'post_author'))
+    if author: sender='anon:'+author[:200]
+    r={'id':mid,'date':num(field(m,'date')),'from':sender,'text':txt(field(m,'message')),'out':bool(field(m,'out',False))}
+    rep=field(m,'reply_to'); fwd=field(m,'fwd_from')
+    for key,val in (('reply_to',num(field(rep,'reply_to_msg_id'))),('reply_peer',peer_key(field(rep,'reply_to_peer_id'))),('forward_from',txt(field(fwd,'from_name')) or peer_key(field(fwd,'from_id'))),('forward_date',num(field(fwd,'date'))),('edited',num(field(m,'edit_date'))),('album_id',txt(field(m,'grouped_id')) if num(field(m,'grouped_id')) else ''),('views',num(field(m,'views'))),('forwards',num(field(m,'forwards')))):
+        if val: r[key]=val
+    if forum: r['topic_id']=forced or topic_of(m,known)
+    action=field(m,'action')
+    if action is not None: r['service']=cls(action)
+    entities=[]
+    for e in seq(field(m,'entities')):
+        item={'type':cls(e).replace('TL_messageEntity',''),'offset':num(field(e,'offset')),'length':num(field(e,'length'))}
+        for k in ('url','language','user_id','document_id'):
+            if field(e,k) is not None: item[k]=txt(field(e,k))
+        entities.append(item)
+    if entities: r['entities']=entities
+    reactions=[]
+    for a in seq(field(field(m,'reactions'),'results')):
+        react=field(a,'reaction'); label=txt(field(react,'emoticon')) or txt(field(react,'document_id')) or cls(react)
+        reactions.append({'reaction':label,'count':num(field(a,'count'))})
+    if reactions: r['reactions']=reactions
+    if med: r['media']=med
+    return r
+
+def matches(r,o):
+    if o['start'] and r['date']<o['start']: return False
+    if o['end'] and r['date']>=o['end']: return False
+    if o['min_id'] and r['id']<o['min_id']: return False
+    if o['max_id'] and r['id']>o['max_id']: return False
+    if not o['service'] and r.get('service'): return False
+    if o['direction']==1 and not r['out']: return False
+    if o['direction']==2 and r['out']: return False
+    if o['kind']==1 and not r.get('media'): return False
+    if o['kind']==2 and not r['text'].strip(): return False
+    if o['kind']==3 and (not r['text'].strip() or r.get('media')): return False
+    if o['query'] and o['query'].casefold() not in (r['text']+' '+r.get('media',{}).get('name','')).casefold(): return False
+    if o['sender'] and r['from']!=o['sender']: return False
+    return True
+
+def state(db,k,default=''):
+    row=db.execute('SELECT val FROM state WHERE key=?',(k,)).fetchone()
+    return row[0] if row else default
+
+def put(db,k,v):
+    db.execute('INSERT OR REPLACE INTO state(key,val) VALUES (?,?)',(k,txt(v)))
+
+def open_db(path):
+    db=sqlite3.connect(path)
+    db.execute('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY,date INTEGER,sender TEXT,body TEXT,meta TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS participants (key TEXT PRIMARY KEY,name TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY,val TEXT)')
+    db.execute('CREATE INDEX IF NOT EXISTS messages_date ON messages(date,id)')
+    db.commit()
+    return db
+
+def copy_atomic(source,dest,stop,expected=0):
+    tmp=dest+'.part'
+    try:
+        n=0
+        with open(source,'rb') as src, open(tmp,'wb') as out:
+            while True:
+                if stop.is_set(): raise Paused()
+                b=src.read(1024*1024)
+                if not b: break
+                out.write(b); n+=len(b)
+            out.flush(); os.fsync(out.fileno())
+        if n<=0 or (expected and n!=expected): raise IOError('Неполный файл (%d/%d)'%(n,expected))
+        os.replace(tmp,dest)
+        return n
+    finally:
+        if os.path.exists(tmp): os.remove(tmp)
+
+def media_path(loader,m,doc,sz,expected):
+    # getPathToMessage may locate a user-selected/downloaded path not in the default directory.
+    candidates=[]
+    if doc is not None: candidates.append(txt(field(m,'attachPath')))
+    if doc is not None:
+        f=invoke(loader,'getPathToMessage',m)
+        if f is not None: candidates.append(txt(invoke(f,'getAbsolutePath')))
+    obj=doc if doc is not None else sz
+    if obj is not None:
+        for args in ((obj,), (obj,False),(obj,True)):
+            f=invoke(loader,'getPathToAttach',*args)
+            if f is not None: candidates.append(txt(invoke(f,'getAbsolutePath')))
+    for p in candidates:
+        if p and not p.endswith(('.tmp','.part','.temp')):
+            try:
+                n=os.path.getsize(p)
+                if os.path.isfile(p) and n>0 and (not expected or n==expected): return p
+            except OSError: pass
+    return ''
+
+def save_media(account,m,r,o,folder,stop):
+    med=r['media']; kind=med['type']
+    if not o['media']: return 'metadata'
+    if kind not in TYPES: return 'unsupported'
+    if kind not in o['media_types']: return 'filtered'
+    if stop.is_set(): raise Paused()
+    from org.telegram.messenger import FileLoader, ImageLocation
+    loader=FileLoader.getInstance(account)
+    raw=field(m,'media'); doc=field(raw,'document'); ph=field(raw,'photo'); sz=photo_size(ph)
+    if doc is not None and 'Empty' in cls(doc): doc=None
+    if doc is None and sz is None: return 'unsupported'
+    size=expected_size(doc,sz)
+    cap=o['max_mb']*1024*1024
+    if cap and not size: return 'unknown_size'
+    if cap and size>cap: return 'too_large'
+    path=media_path(loader,m,doc,sz,size)
+    if not path and o['media']==2:
+        try:
+            priority=FileLoader.PRIORITY_LOW
+            if doc is not None: loader.loadFile(doc,m,priority,0)
+            else: loader.loadFile(ImageLocation.getForPhoto(sz,ph),m,'jpg',priority,0)
+            deadline=time.monotonic()+o['media_wait']
+            while time.monotonic()<deadline:
+                if stop.wait(.5): raise Paused()
+                path=media_path(loader,m,doc,sz,size)
+                if path: break
+        except Paused: raise
+        except Exception as e:
+            med['error']=txt(e)[:250]; return 'download_error'
+    if not path: return 'timeout' if o['media']==2 else 'not_downloaded'
+    if cap and os.path.getsize(path)>cap: return 'too_large'
+    name=med.get('name') or os.path.basename(path)
+    if kind=='photo': name='photo.jpg'
+    if not os.path.splitext(name)[1]: name+=os.path.splitext(path)[1] or '.bin'
+    base,ext=os.path.splitext(name)
+    safe=safe_name(base)[:78]+(ext if re.fullmatch(r'\.[A-Za-z0-9_+-]{1,15}',ext) else '.bin')
+    rel='media/%s_%s'%(r['id'],safe); dest=os.path.join(folder,rel)
+    os.makedirs(os.path.dirname(dest),exist_ok=True)
+    try:
+        # Never trust a leftover partial file. Previously committed files are checked by size.
+        if not (os.path.isfile(dest) and os.path.getsize(dest)==os.path.getsize(path)):
+            copy_atomic(path,dest,stop,size)
+        med['file']=rel; med['saved_size']=os.path.getsize(dest)
+        return 'saved'
+    except Paused: raise
+    except Exception as e:
+        med['error']=txt(e)[:250]; return 'copy_error'
+
+class ChatExportAIPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self._lock=threading.Lock(); self._stop=threading.Event(); self._active=True; self._busy=False; self._status=''
+        self.add_menu_item(MenuItemData(menu_type=MenuItemType.CHAT_ACTION_MENU,text='Экспорт чата / AI',item_id=MENU_ID,on_click=self._menu))
+        self.log('Chat Export + AI '+__version__+' enabled')
+
+    def on_plugin_unload(self):
+        self._active=False; self._stop.set()
+        try: self.remove_menu_item(MENU_ID)
+        except Exception: pass
+
+    def create_settings(self):
+        return [Header(text='Объём и фильтры'),
+                Selector(key='limit',text='Быстрый лимит (на тему)',items=['Все','1 000','5 000','20 000'],default=0),
+                Input(key='custom_limit',text='Свой лимит (0 = без ограничения)',default='',subtext='Пусто — использовать быстрый лимит'),
+                Input(key='date_start',text='Дата начала UTC (ГГГГ-ММ-ДД)',default=''),
+                Input(key='date_end',text='Дата конца UTC, включительно',default=''),
+                Input(key='min_id',text='От ID сообщения, включительно',default=''),
+                Input(key='max_id',text='До ID сообщения, включительно',default=''),
+                Input(key='query',text='Содержит текст (без учёта регистра)',default=''),
+                Input(key='sender',text='Автор: u123 / c123 / anon:имя',default=''),
+                Selector(key='direction',text='Направление',items=['Все','Исходящие','Входящие'],default=0),
+                Selector(key='kind',text='Тип сообщений',items=['Все','С медиа','С текстом (включая подписи)','Только текст без медиа'],default=0),
+                Switch(key='service',text='Служебные сообщения в полном архиве',default=True),
+                Header(text='Формат AI / TXT'),Switch(key='ai_time',text='Время HH:MM в AI',default=True),Switch(key='ai_service',text='Служебные сообщения в AI',default=False),
+                Header(text='Вложения (только ZIP)'),Selector(key='media',text='Режим вложений',items=MEDIA_MODES,default=0),
+                Input(key='max_mb',text='Максимум МиБ на файл (0 = без лимита)',default='100'),
+                Input(key='media_wait',text='Ожидание файла, секунд',default='120')]+[
+                Switch(key='media_'+k,text=label,default=True) for k,label in zip(TYPES,TYPE_LABELS)]+[
+                Header(text='Сеть и хранение'), Input(key='delay_ms',text='Пауза между страницами, мс',default='500'),
+                Switch(key='retry_media',text='Повторить недокачанные медиа один раз',default=True),
+                Switch(key='full_date_scan',text='Проверять всю историю для фильтра по дате',default=False,subtext='Для импортированных или необычно датированных сообщений; медленнее'),
+                Switch(key='keep_checkpoint',text='Оставлять рабочую копию после успеха',default=False),
+                Divider(text='Период и ID включительны. Лимит считается после фильтров. Для одной операции можно изменить параметры в окне запуска. Защищённые, секретные и самоуничтожающиеся сообщения не экспортируются. Рабочие файлы хранятся локально в приватном каталоге приложения.')]
+
+    def _activity(self):
+        f=get_last_fragment(); return f.getParentActivity() if f else None
+
+    def _alert(self,title,msg):
+        def show():
+            try:
+                from ui.alert import AlertDialogBuilder
+                a=self._activity()
+                if not a: return
+                b=AlertDialogBuilder(a); b.set_title(title); b.set_message(msg)
+                b.set_positive_button('OK',lambda d,w:d.dismiss()); b.show()
+            except Exception: log('[chat_export_ai] '+traceback.format_exc())
+        run_on_ui_thread(show)
+
+    def _choose(self,title,items,callback):
+        def show():
+            try:
+                if not self._active: return
+                from ui.alert import AlertDialogBuilder
+                a=self._activity()
+                if not a: raise RuntimeError('Нет активного окна Telegram')
+                b=AlertDialogBuilder(a); b.set_title(title)
+                def selected(d,i):
+                    d.dismiss()
+                    try: callback(int(i))
+                    except Exception as e: self._alert('Ошибка',txt(e))
+                b.set_items(items,selected); b.set_negative_button('Отмена',lambda d,w:d.dismiss()); b.show()
+            except Exception as e: self._alert('Ошибка меню',txt(e))
+        run_on_ui_thread(show)
+
+    def _check(self):
+        if not self._active or self._stop.is_set(): raise Paused()
+
+    def _guard(self,account,dialog,ctx=None):
+        from java import jlong
+        from org.telegram.messenger import UserConfig, DialogObject
+        if not dialog or (ctx or {}).get('encryptedChat') is not None:
+            raise RuntimeError('Секретные или неопределённые чаты не поддерживаются')
+        if DialogObject.isEncryptedDialog(jlong(dialog)): raise RuntimeError('Секретные чаты не поддерживаются')
+        me=num(UserConfig.getInstance(account).getClientUserId())
+        if not me: raise RuntimeError('Аккаунт не авторизован')
+        ctrl=get_messages_controller(account)
+        chat=ctrl.getChat(jlong(-dialog)) if dialog<0 else None
+        if chat is None and dialog<0: chat=(ctx or {}).get('chat')
+        if dialog<0 and chat is None: raise RuntimeError('Не удалось проверить тип и защиту группы/канала')
+        if chat is not None:
+            if bool(field(chat,'noforwards',False)) or bool(invoke(ctrl,'isChatNoForwards',chat)):
+                raise RuntimeError('В чате запрещено копирование содержимого')
+            name=txt(field(chat,'title')) or str(dialog)
+        else:
+            user=ctrl.getUser(jlong(dialog)) or (ctx or {}).get('user')
+            name=user_name(user) if user is not None else str(dialog)
+        return me,chat,name
+
+    def _menu(self,context=None):
+        if not self._active: return
+        if self._busy:
+            self._choose(self._status or 'Экспорт выполняется',['Продолжать','Приостановить (сохранить прогресс)'],lambda i:self._stop.set() if i==1 else None); return
+        try:
+            from org.telegram.messenger import UserConfig
+            c=context or {}; f=c.get('fragment') or get_last_fragment()
+            account=num(c.get('account'),num(UserConfig.selectedAccount)); dialog=num(c.get('dialog_id')) or num(invoke(f,'getDialogId')) or num(field(f,'dialog_id'))
+            if not dialog:
+                dialog=-num(field(c.get('chat'),'id')) or num(field(c.get('user'),'id'))
+            me,chat,name=self._guard(account,dialog,c)
+            ctx={'account':account,'dialog':dialog,'me':me,'name':name,'forum':bool(field(chat,'forum',False)),'current':self._current_topic(c,f)}
+            self._choose(name+' — экспорт',['Новый / продолжить с теми же параметрами','Восстановить старый экспорт v1.0','Продолжить сохранённую задачу v2.0','Удалить рабочие копии этого чата'],lambda i:self._main_choice(ctx,i))
+        except Exception as e: self._alert('Экспорт недоступен',txt(e))
+
+    def _current_topic(self,c,f):
+        for k in ('topic_id','topicId','currentTopicId','threadMessageId','thread_message_id'):
+            v=num(c.get(k)) or num(field(f,k))
+            if v>0: return v
+        for k in ('getTopicId','getCurrentTopicId','getThreadMessageId'):
+            v=num(invoke(f,k))
+            if v>0: return v
+        topic=field(f,'forumTopic') or field(f,'currentTopic') or c.get('topic')
+        return num(field(topic,'id')) or num(invoke(field(f,'threadMessageObject'),'getId'))
+
+    def _main_choice(self,ctx,i):
+        if i==1: self._recover_legacy_menu(ctx); return
+        if i==2: self._resume_menu(ctx); return
+        if i==3:
+            self._choose('Удалить незавершённые экспорты этого чата?',['Нет','Да, удалить рабочие копии v2'],lambda j:self._clear(ctx) if j==1 else None); return
+        if ctx['forum']:
+            self._choose('Темы форума',['Все темы (общая история)','Текущая открытая тема','Выбрать темы из списка'],lambda j:self._scope(ctx,j))
+        else: self._format(ctx,[],[])
+
+    def _scope(self,ctx,i):
+        if i==0: self._format(ctx,[],[]); return
+        if i==1 and not ctx['current']:
+            self._alert('Тема не определена','Выберите тему из списка.'); return
+        def load():
+            topics=self._topics(ctx)
+            if i==1:
+                chosen=[t for t in topics if t['id']==ctx['current']]
+                if not chosen: raise RuntimeError('Текущая тема не найдена в списке')
+                self._format(ctx,chosen,topics)
+            else: self._topic_picker(ctx,topics)
+        self._launch(load)
+
+    def _topic_picker(self,ctx,topics,chosen=None):
+        def show():
+            try:
+                from ui.alert import AlertDialogBuilder
+                from android.widget import LinearLayout,ScrollView,CheckBox
+                a=self._activity(); root=LinearLayout(a); root.setOrientation(1); scroll=ScrollView(a); scroll.addView(root)
+                boxes=[]
+                for t in topics:
+                    cb=CheckBox(a); cb.setText(t['title']+' (#%d)'%t['id']); cb.setChecked(chosen is None or t['id'] in chosen); root.addView(cb); boxes.append(cb)
+                b=AlertDialogBuilder(a); b.set_title('Выберите темы'); b.set_view(scroll)
+                def next_(d,w):
+                    selected=[t for t,c in zip(topics,boxes) if c.isChecked()]; d.dismiss()
+                    if selected: self._format(ctx,selected,topics)
+                    else: self._alert('Темы','Не выбрано ни одной темы')
+                def toggle(d,w):
+                    d.dismiss(); self._topic_picker(ctx,topics,set() if any(c.isChecked() for c in boxes) else {t['id'] for t in topics})
+                b.set_positive_button('Далее',next_); b.set_neutral_button('Все / ничего',toggle); b.set_negative_button('Отмена',lambda d,w:d.dismiss()); b.show()
+            except Exception as e: self._alert('Темы',txt(e))
+        run_on_ui_thread(show)
+
+    def _format(self,ctx,selected,topics):
+        self._choose('Формат экспорта',FORMATS,lambda i:self._run_form(ctx,selected,topics,i))
+
+    def _defaults(self,mode):
+        get=self.get_setting
+        lim=txt(get('custom_limit','')).strip() or str(LIMITS[min(3,max(0,num(get('limit',0))))])
+        return dict(limit=lim,date_start=txt(get('date_start','')),date_end=txt(get('date_end','')),min_id=txt(get('min_id','')),max_id=txt(get('max_id','')),query=txt(get('query','')),sender=txt(get('sender','')),media=min(2,max(0,num(get('media',0)))) if mode in (1,2) else 0,max_mb=txt(get('max_mb','100')),media_wait=txt(get('media_wait','120')),direction=min(2,max(0,num(get('direction',0)))),kind=min(3,max(0,num(get('kind',0)))),service=bool(get('service',True)),ai_time=bool(get('ai_time',True)),ai_service=bool(get('ai_service',False)),media_types=[k for k in TYPES if get('media_'+k,True)],delay_ms=txt(get('delay_ms','500')),retry_media=bool(get('retry_media',True)),full_date_scan=bool(get('full_date_scan',False)),keep_checkpoint=bool(get('keep_checkpoint',False)))
+
+    def _run_form(self,ctx,selected,topics,mode):
+        def show():
+            try:
+                from ui.alert import AlertDialogBuilder
+                from android.widget import LinearLayout,ScrollView,EditText,TextView,RadioGroup,RadioButton
+                a=self._activity(); root=LinearLayout(a); root.setOrientation(1); scroll=ScrollView(a); scroll.addView(root)
+                pad=int(16*float(a.getResources().getDisplayMetrics().density)); root.setPadding(pad,0,pad,0)
+                defaults=self._defaults(mode); edits={}
+                def label(s):
+                    t=TextView(a); t.setText(s); root.addView(t)
+                for k,s in [('limit','Последних подходящих сообщений (0 = все; на тему)'),('date_start','Дата с UTC: ГГГГ-ММ-ДД'),('date_end','Дата по UTC: ГГГГ-ММ-ДД'),('min_id','ID с (включительно)'),('max_id','ID по (включительно)'),('query','Поиск текста / имени файла'),('sender','Автор: u123 / c123 / anon:имя')]:
+                    label(s); e=EditText(a); e.setSingleLine(True); e.setText(txt(defaults[k])); root.addView(e); edits[k]=e
+                group=None; radios=[]
+                if mode in (1,2):
+                    label('Вложения'); group=RadioGroup(a)
+                    for j,s in enumerate(MEDIA_MODES):
+                        r=RadioButton(a); r.setId(100+j); r.setText(s); group.addView(r); radios.append(r)
+                    group.check(100+defaults['media']); root.addView(group)
+                    label('Максимальный размер файла, МиБ (0 = без лимита)'); e=EditText(a); e.setSingleLine(True); e.setText(defaults['max_mb']); root.addView(e); edits['max_mb']=e
+                label('Типы медиа, направление, служебные сообщения и прочие параметры — в настройках плагина.')
+                b=AlertDialogBuilder(a); b.set_title('Параметры: '+ctx['name']); b.set_view(scroll)
+                def start(d,w):
+                    try:
+                        for k,e in edits.items(): defaults[k]=txt(e.getText())
+                        if group is not None: defaults['media']=max(0,group.getCheckedRadioButtonId()-100)
+                        o=self._validate(defaults); d.dismiss(); self._launch(lambda:self._work(ctx,selected,topics,mode,o))
+                    except Exception as e: self._alert('Проверьте параметры',txt(e))
+                b.set_positive_button('Экспорт',start); b.set_negative_button('Отмена',lambda d,w:d.dismiss()); b.show()
+            except Exception as e: self._alert('Ошибка параметров',txt(e))
+        run_on_ui_thread(show)
+
+    def _validate(self,o):
+        o=dict(o); o['start']=day_boundary(o.pop('date_start')); o['end']=day_boundary(o.pop('date_end'),True)
+        if o['start'] and o['end'] and o['start']>=o['end']: raise ValueError('Дата начала позже даты конца')
+        for k,label,lo,hi in [('limit','Лимит',0,2**31-1),('min_id','ID с',0,2**31-1),('max_id','ID по',0,2**31-1),('max_mb','Размер',0,100000),('media_wait','Ожидание',5,3600),('delay_ms','Пауза',250,10000)]:
+            o[k]=integer_setting(o[k],label,lo,hi)
+        if o['min_id'] and o['max_id'] and o['min_id']>o['max_id']: raise ValueError('Неверный диапазон ID')
+        o['query']=o['query'].strip(); o['sender']=o['sender'].strip()
+        if o['sender'] and not re.fullmatch(r'(?:[uc][0-9]+|anon:.+)',o['sender']): raise ValueError('Автор: u123 / c123 / anon:имя')
+        return o
+
+    def _launch(self,func):
+        with self._lock:
+            if self._busy or not self._active: return
+            self._busy=True; self._stop.clear(); self._status='Подготовка экспорта'
+        def job():
+            try: func()
+            except Paused: self._alert('Экспорт приостановлен','Прогресс сохранён. Продолжите сохранённую задачу из меню.')
+            except Exception as e:
+                self.log('Export ERROR: '+traceback.format_exc()); self._alert('Экспорт приостановлен',txt(e)+'\nРабочая копия (если создана) не удалена.')
+            finally:
+                with self._lock: self._busy=False; self._status=''
+        threading.Thread(target=job,daemon=True).start()
+
+    def _request(self,req,account):
+        from org.telegram.tgnet import ConnectionsManager
+        for attempt in range(5):
+            self._check(); box={}; event=threading.Event()
+            def cb(response,error,box=box,event=event):
+                box['response']=response; box['error']=error; event.set()
+            if attempt==4:
+                from java import dynamic_proxy
+                from org.telegram.tgnet import RequestDelegate
+                class Delegate(dynamic_proxy(RequestDelegate)):
+                    def run(self,response,error): cb(response,error)
+                delegate=Delegate()
+                rid=ConnectionsManager.getInstance(account).sendRequest(req,delegate)
+            else:
+                rid=send_request(req,cb,account=account)
+            deadline=time.monotonic()+45
+            while not event.wait(.25):
+                if self._stop.is_set() or not self._active or time.monotonic()>deadline:
+                    if rid is not None: invoke(ConnectionsManager.getInstance(account),'cancelRequest',int(rid),True)
+                    self._check(); break
+            self._check()
+            if not event.is_set():
+                if self._stop.wait(min(8,2**attempt)): raise Paused()
+                continue
+            err=box.get('error'); resp=box.get('response')
+            if err is None and resp is not None: return resp
+            msg=txt(field(err,'text',err)) or 'Пустой ответ Telegram'
+            wait=re.search(r'FLOOD_WAIT_(\d+)',msg)
+            if wait:
+                seconds=int(wait.group(1)); self._status='Telegram FLOOD_WAIT: %d с'%seconds
+                if seconds>900: raise RuntimeError(msg+' — повторите после окончания ожидания')
+                if self._stop.wait(seconds+1): raise Paused()
+                continue
+            if not resp and err is None or num(field(err,'code'))>=500:
+                if self._stop.wait(min(8,2**attempt)): raise Paused()
+                continue
+            raise RuntimeError('Telegram: '+msg)
+        raise RuntimeError('Telegram не ответил после повторных запросов')
+
+    def _peer(self,ctx):
+        from java import jlong
+        me,_,_=self._guard(ctx['account'],ctx['dialog'])
+        if me!=ctx['me']: raise RuntimeError('Аккаунт изменился, экспорт остановлен')
+        p=get_messages_controller(ctx['account']).getInputPeer(jlong(ctx['dialog']))
+        if p is None or 'Empty' in cls(p): raise RuntimeError('Нет InputPeer выбранного чата')
+        return p
+
+    def _topics(self,ctx):
+        from org.telegram.tgnet import TLRPC
+        peer=self._peer(ctx); constructors=[]
+        try:
+            from org.telegram.tgnet.tl import TL_forum
+            constructors.append(TL_forum)
+        except Exception: pass
+        constructors.append(TLRPC)
+        ctor=None; channel=False
+        for name in ('TL_messages_getForumTopics','TL_channels_getForumTopics'):
+            for module in constructors:
+                ctor=field(module,name)
+                if ctor is not None: channel=name.startswith('TL_channels'); break
+            if ctor is not None: break
+        if ctor is None: raise RuntimeError('API списка тем отсутствует в этой сборке')
+        result={}; cursor=(0,0,0)
+        for _ in range(500):
+            self._check(); req=ctor()
+            if channel:
+                from java import jlong
+                req.channel=get_messages_controller(ctx['account']).getInputChannel(jlong(-ctx['dialog']))
+            else: req.peer=peer
+            req.offset_date,req.offset_id,req.offset_topic=cursor; req.limit=100
+            resp=self._request(req,ctx['account']); page=seq(field(resp,'topics'))
+            if not page: break
+            dates={num(field(m,'id')):num(field(m,'date')) for m in seq(field(resp,'messages'))}
+            for t in page:
+                tid=num(field(t,'id'))
+                if tid>0 and 'Deleted' not in cls(t): result[tid]={'id':tid,'title':txt(field(t,'title')) or 'Тема #%d'%tid}
+            last=page[-1]; mid=num(field(last,'top_message')); nxt=(dates.get(mid,num(field(last,'date'))),mid,num(field(last,'id')))
+            if len(page)<100 and len(result)>=num(field(resp,'count'),len(result)): break
+            if not nxt[2] or nxt==cursor: raise RuntimeError('Не удаётся продолжить список тем')
+            cursor=nxt
+            if self._stop.wait(.5): raise Paused()
+        else: raise RuntimeError('Слишком много страниц тем')
+        result.setdefault(1,{'id':1,'title':'Общая'}); return sorted(result.values(),key=lambda x:(x['id']!=1,x['title'].casefold(),x['id']))
+
+    def _history(self,ctx,peer,tid,offset,o):
+        from org.telegram.tgnet import TLRPC
+        req=TLRPC.TL_messages_getReplies() if tid>1 else TLRPC.TL_messages_getHistory()
+        if tid>1: req.msg_id=tid
+        req.peer=peer; req.offset_id=offset; req.offset_date=0; req.add_offset=0; req.limit=PAGE; req.max_id=0; req.min_id=0; req.hash=0
+        # First request can jump directly to an upper ID/date. The local filter is authoritative.
+        if not offset:
+            if o['max_id'] and o['max_id']<2**31-1: req.offset_id=o['max_id']+1
+            elif o['end'] and not o.get('full_date_scan'): req.offset_date=o['end']
+        resp=self._request(req,ctx['account'])
+        if field(resp,'messages') is None: raise RuntimeError('Неожиданный формат истории: '+cls(resp))
+        return resp,seq(field(resp,'messages'))
+
+    def _root(self):
+        from org.telegram.messenger import ApplicationLoader
+        root=os.path.join(txt(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath()),'chat_export_ai_v2'); os.makedirs(root,exist_ok=True); return root
+
+    def _prefix(self,ctx): return 'a%d_u%d_d%d_'%(ctx['account'],ctx['me'],ctx['dialog'])
+
+    def _folder(self,ctx,selected,mode,o):
+        identity={'selected':sorted(t['id'] for t in selected),'mode':mode,'options':{k:v for k,v in o.items() if k not in ('delay_ms','media_wait','keep_checkpoint','retry_media')}}
+        key=hashlib.sha256(compact(identity).encode()).hexdigest()[:20]
+        return os.path.join(self._root(),self._prefix(ctx)+key)
+
+    def _jobs(self,ctx):
+        result=[]; root=self._root()
+        for name in sorted(os.listdir(root)):
+            p=os.path.join(root,name)
+            if not name.startswith(self._prefix(ctx)) or not os.path.isfile(os.path.join(p,'checkpoint.sqlite')): continue
+            try:
+                with open(os.path.join(p,'job.json'),encoding='utf-8') as f: j=json.load(f)
+                if j['ctx']['me']!=ctx['me'] or j['ctx']['dialog']!=ctx['dialog']: continue
+                db=sqlite3.connect(os.path.join(p,'checkpoint.sqlite'))
+                try: n=db.execute('SELECT count(*) FROM messages').fetchone()[0]; finished=state(db,'published')=='1'; complete=state(db,'history_done')=='1'
+                finally: db.close()
+                result.append((p,j,n,finished,complete))
+            except Exception: continue
+        return result
+
+    def _resume_menu(self,ctx):
+        jobs=self._jobs(ctx)
+        if not jobs: self._alert('Экспорт','Нет сохранённых задач v2'); return
+        self._choose('Сохранённые задачи',[(('Готово' if done else 'История готова' if complete else 'Пауза')+' · %d · '%n+FORMATS[j['mode']]+' · '+j.get('created','')) for p,j,n,done,complete in jobs],lambda i:self._resume(ctx,jobs[i]))
+
+    def _resume(self,ctx,job):
+        p,j,n,done,complete=job
+        if done:
+            self._choose('Архив уже опубликован',['Отмена','Сформировать и сохранить ещё раз'],lambda i:self._launch(lambda:self._work(ctx,j['selected'],j['topics'],j['mode'],j['options'],p,True)) if i==1 else None)
+        else: self._launch(lambda:self._work(ctx,j['selected'],j['topics'],j['mode'],j['options'],p))
+
+    def _clear(self,ctx):
+        for p,*_ in self._jobs(ctx): shutil.rmtree(p)
+        self._alert('Экспорт','Рабочие копии v2 удалены. Файлы в Downloads не затронуты.')
+
+    def _participants(self,db,resp):
+        for u in seq(field(resp,'users')):
+            db.execute('INSERT OR REPLACE INTO participants VALUES (?,?)',('u'+str(num(field(u,'id'))),user_name(u)))
+        for c in seq(field(resp,'chats')):
+            db.execute('INSERT OR REPLACE INTO participants VALUES (?,?)',('c'+str(num(field(c,'id'))),txt(field(c,'title'))))
+
+    def _work(self,ctx,selected,topics,mode,o,folder=None,reprint=False):
+        self._check(); peer=self._peer(ctx)
+        folder=folder or self._folder(ctx,selected,mode,o); os.makedirs(folder,exist_ok=True)
+        jobpath=os.path.join(folder,'job.json'); job={'ctx':ctx,'selected':selected,'topics':topics,'mode':mode,'options':o,'created':dt.datetime.now().strftime('%Y-%m-%d %H:%M')}
+        if os.path.exists(jobpath):
+            with open(jobpath,encoding='utf-8') as f: oldjob=json.load(f)
+            topics=oldjob.get('topics',topics); job['created']=oldjob.get('created',job['created'])
+        db=open_db(os.path.join(folder,'checkpoint.sqlite'))
+        try:
+            if state(db,'published')=='1' and not reprint:
+                raise RuntimeError('Эта задача уже завершена. Выберите сохранённую задачу для повторной публикации или удалите рабочую копию.')
+            if ctx['forum'] and not topics and state(db,'history_done')!='1': topics=self._topics(ctx)
+            job['topics']=topics
+            with open(jobpath+'.tmp','w',encoding='utf-8') as f: json.dump(job,f,ensure_ascii=False)
+            os.replace(jobpath+'.tmp',jobpath)
+            known={t['id'] for t in topics}
+            tasks=selected or [{'id':0,'title':'Вся история'}]
+            if state(db,'history_done')!='1':
+                for t in tasks:
+                    tid=t['id']; prefix='task_%d_'%tid
+                    if state(db,prefix+'done')=='1': continue
+                    offset=num(state(db,prefix+'offset')); included=num(state(db,prefix+'included'))
+                    while not o['limit'] or included<o['limit']:
+                        self._check(); self._status='%s: %d сообщений, ID %d'%(t['title'],included,offset)
+                        resp,page=self._history(ctx,peer,tid,offset,o)
+                        # Re-check the account and restrictions before writing this page.
+                        self._peer(ctx)
+                        if not page: break
+                        ids=[num(field(m,'id')) for m in page if num(field(m,'id'))>0]
+                        if not ids: raise RuntimeError('Страница истории без допустимых ID')
+                        if offset:
+                            page=[m for m in page if 0<num(field(m,'id'))<offset]
+                            ids=[num(field(m,'id')) for m in page]
+                            if not ids: raise RuntimeError('Telegram повторил страницу; прогресс не сдвинут')
+                        oldest=min(ids); page.sort(key=lambda m:num(field(m,'id')),reverse=True)
+                        self._participants(db,resp)
+                        for m in page:
+                            self._check(); r=parse_message(m,ctx['me'],ctx['dialog'],ctx['forum'],known,tid if tid>1 else 0)
+                            if r is None or (tid==1 and r.get('topic_id')!=1) or not matches(r,o): continue
+                            if db.execute('SELECT 1 FROM messages WHERE id=?',(r['id'],)).fetchone(): continue
+                            if r['from'].startswith('anon:'): db.execute('INSERT OR IGNORE INTO participants VALUES (?,?)',(r['from'],r['from'][5:]))
+                            if r.get('media'):
+                                self._status='%s: %d сообщений; вложение #%d'%(t['title'],included,r['id'])
+                                r['media']['export_file_status']=save_media(ctx['account'],m,r,o,folder,self._stop)
+                            db.execute('INSERT INTO messages VALUES (?,?,?,?,?)',(r['id'],r['date'],r['from'],r['text'],compact(r))); included+=1
+                            if o['limit'] and included>=o['limit']: break
+                        offset=oldest; put(db,prefix+'offset',offset); put(db,prefix+'included',included); db.commit()
+                        # Short pages are not EOF. Stop only on an empty page or a proven lower ID boundary.
+                        if o['min_id'] and oldest<=o['min_id']: break
+                        # Ordinary history is reverse chronological; full scan is available for imports.
+                        dates=[num(field(m,'date')) for m in page]
+                        if o['start'] and not o.get('full_date_scan') and dates and all(0<d<o['start'] for d in dates): break
+                        if self._stop.wait(o['delay_ms']/1000): raise Paused()
+                    put(db,prefix+'done','1'); db.commit()
+                self._check(); put(db,'history_done','1'); db.commit()
+            if o['media']==2 and o['retry_media'] and state(db,'media_retry_done')!='1':
+                self._retry_media(ctx,db,folder,o,peer)
+                put(db,'media_retry_done','1'); db.commit()
+            self._check(); self._status='Формирование архива'
+            path,mime=self._render(db,folder,ctx,topics,mode,o)
+            self._status='Сохранение в Downloads'; self._check(); self._peer(ctx)
+            uri=self._publish(path,mime,db)
+            put(db,'published','1'); db.commit()
+            counts=self._counts(db); count=db.execute('SELECT count(*) FROM messages').fetchone()[0]
+            self._finish(count,counts,state(db,'published_name',os.path.basename(path)),uri,mime)
+        finally: db.close()
+        if not o['keep_checkpoint']:
+            shutil.rmtree(folder,ignore_errors=True)
+
+    def _belongs(self,m,ctx):
+        p=peer_key(field(m,'peer_id')); f=peer_key(field(m,'from_id'))
+        target=('u' if ctx['dialog']>0 else 'c')+str(abs(ctx['dialog']))
+        return p==target or (ctx['dialog']>0 and p=='u'+str(ctx['me']) and f==target)
+
+    def _retry_media(self,ctx,db,folder,o,peer):
+        from org.telegram.tgnet import TLRPC
+        retry={'timeout','download_error','copy_error','not_downloaded'}
+        cursor=0
+        while True:
+            rows=db.execute('SELECT id,meta FROM messages WHERE id>? ORDER BY id LIMIT 100',(cursor,)).fetchall()
+            if not rows: break
+            cursor=rows[-1][0]
+            for mid,raw in rows:
+                self._check(); r=json.loads(raw); med=r.get('media',{})
+                if med.get('export_file_status') not in retry or med.get('retried'): continue
+                self._status='Повтор вложения #%d'%mid
+                try:
+                    item=TLRPC.TL_inputMessageID(); item.id=mid
+                    if 'Channel' in cls(peer):
+                        from java import jlong
+                        req=TLRPC.TL_channels_getMessages(); req.channel=get_messages_controller(ctx['account']).getInputChannel(jlong(-ctx['dialog']))
+                    else: req=TLRPC.TL_messages_getMessages()
+                    req.id.add(item); resp=self._request(req,ctx['account']); self._peer(ctx)
+                    page=seq(field(resp,'messages')); m=next((x for x in page if num(field(x,'id'))==mid),None)
+                    if m is None or 'MessageEmpty' in cls(m): med['export_file_status']='unavailable'
+                    elif not self._belongs(m,ctx): med['export_file_status']='unavailable'
+                    elif bool(field(m,'noforwards',False)) or num(field(m,'ttl_period')) or num(field(field(m,'media'),'ttl_seconds')) or bool(field(field(m,'media'),'view_once',False)):
+                        # Content protection changed after the first pass: do not download it.
+                        med['export_file_status']='restricted'
+                    elif any(k in med and med[k]!= (media_meta(m) or {}).get(k) for k in ('telegram_document_id','telegram_photo_id')): med['export_file_status']='media_changed'
+                    else:
+                        med.pop('error',None); med['export_file_status']=save_media(ctx['account'],m,r,o,folder,self._stop)
+                except Paused: raise
+                except Exception as e:
+                    # Server flood/timeout stays resumable rather than being marked retried.
+                    if 'FLOOD_WAIT' in txt(e) or 'не ответил' in txt(e): raise
+                    med['error']=txt(e)[:250]; med['export_file_status']='retry_error'
+                med['retried']=True; db.execute('UPDATE messages SET meta=? WHERE id=?',(compact(r),mid)); db.commit()
+                if self._stop.wait(o['delay_ms']/1000): raise Paused()
+
+    def _counts(self,db):
+        c=Counter()
+        for raw, in db.execute('SELECT meta FROM messages'):
+            r=json.loads(raw)
+            if r.get('media'): c[r['media'].get('export_file_status','metadata')]+=1
+        return dict(c)
+
+    def _render(self,db,folder,ctx,topics,mode,o):
+        names=dict(db.execute('SELECT key,name FROM participants')); keys=[k for k, in db.execute('SELECT sender FROM messages GROUP BY sender ORDER BY min(date),min(id)')]; names={k:names.get(k) or k for k in keys}; codes={k:'@%d'%(i+1) for i,k in enumerate(keys)}
+        tnames={t['id']:t['title'] for t in topics}; header={'schema':'chat_export_ai_v2','name':ctx['name'],'dialog_id':ctx['dialog'],'timezone':'UTC','participants':names,'topics':tnames,'filters':o,'media_status':self._counts(db)}
+        def rows():
+            for i,(raw,) in enumerate(db.execute('SELECT meta FROM messages ORDER BY date,id')):
+                if i%100==0: self._check()
+                yield json.loads(raw)
+        def description(r):
+            m=r.get('media')
+            if not m: return ''
+            return '['+m.get('type','media')+(': '+m['name'] if m.get('name') else '')+(' | '+m['file'] if m.get('file') else '')+']'
+        def body(r): return r.get('text','')+(' '+description(r) if r.get('media') else '') or '['+r.get('service','empty')+']'
+        def write_json(path):
+            with open(path,'w',encoding='utf-8',newline='\n') as f:
+                f.write(compact(header)[:-1]+',"messages":['); first=True
+                for r in rows():
+                    f.write(('' if first else ',')+compact(r)); first=False
+                f.write(']}')
+        def write_text(path,ai):
+            with open(path,'w',encoding='utf-8',newline='\n') as f:
+                f.write('# '+ctx['name'].replace('\n',' ')+'\nchat_id='+str(ctx['dialog'])+' | UTC | >ID=reply | ~ID=topic\n')
+                if ai:
+                    for k,v in codes.items(): f.write(v+' '+names[k].replace('\n',' ')+'\n')
+                for tid,name in tnames.items(): f.write('~%d %s\n'%(tid,name.replace('\n',' ')))
+                day=None
+                for r in rows():
+                    if ai and r.get('service') and not o['ai_service']: continue
+                    stamp=iso(r['date']); d=stamp[:10]
+                    if d!=day: f.write('\n## '+d+' UTC\n'); day=d
+                    prefix=str(r['id'])+(' '+stamp[11:16] if not ai or o['ai_time'] else '')+' '+(codes.get(r['from'],r['from']) if ai else names.get(r['from'],r['from']))
+                    if r.get('topic_id'): prefix+=' ~'+str(r['topic_id'])
+                    if r.get('reply_to'): prefix+=' >'+(r.get('reply_peer','')+'/' if r.get('reply_peer') else '')+str(r['reply_to'])
+                    if r.get('forward_from'): prefix+=' fwd='+r['forward_from'].replace('\n',' ')
+                    if r.get('edited'): prefix+=' *'
+                    f.write(prefix+': '+body(r).replace('\r\n','\n').replace('\r','\n').replace('\x00','').replace('\n','\n  ')+'\n')
+        def write_html(path):
+            esc=lambda v:html.escape(txt(v),quote=True)
+            with open(path,'w',encoding='utf-8') as f:
+                f.write('<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+esc(ctx['name'])+'</title><style>body{font:15px system-ui;max-width:900px;margin:20px auto;padding:0 12px;background:#101923;color:#e6eff7}article{padding:10px 14px;margin:8px 0;background:#1b2b39;border-radius:8px;overflow-wrap:anywhere}p{white-space:pre-wrap}small{color:#a7bacb}a{color:#83cbff}article:target{outline:2px solid #ffc96c}img,video{max-width:100%;max-height:460px}audio{max-width:100%}</style><h1>'+esc(ctx['name'])+'</h1>')
+                for r in rows():
+                    f.write('<article id="m%d"><b>%s</b> <small>%s · #%d</small>'%(r['id'],esc(names.get(r['from'],r['from'])),esc(iso(r['date'])),r['id']))
+                    if r.get('topic_id'): f.write('<p><small>Тема: '+esc(tnames.get(r['topic_id'],r['topic_id']))+'</small></p>')
+                    if r.get('reply_to'):
+                        if r.get('reply_peer'): f.write('<small> Ответ: '+esc(r['reply_peer']+'/'+str(r['reply_to']))+'</small>')
+                        else: f.write('<small> Ответ: <a href="#m%d">#%d</a></small>'%(r['reply_to'],r['reply_to']))
+                    if r.get('forward_from'): f.write('<small> Переслано: '+esc(r['forward_from'])+'</small>')
+                    if r.get('text'): f.write('<p>'+esc(r['text'])+'</p>')
+                    if r.get('service'): f.write('<small>'+esc(r['service'])+'</small>')
+                    med=r.get('media')
+                    if med:
+                        rel=med.get('file',''); f.write('<p>'+esc(description(r)))
+                        if rel:
+                            from urllib.parse import quote
+                            url=esc(quote(rel,safe='/'))
+                            f.write(' <a href="'+url+'">Открыть файл</a>')
+                            if med['type'] in ('photo','image') and os.path.splitext(rel)[1].lower() in ('.jpg','.jpeg','.png','.gif','.webp','.avif'): f.write('<br><img loading="lazy" src="'+url+'" alt="">')
+                            elif med['type'] in ('video','round_video','animation'): f.write('<br><video controls preload="none" src="'+url+'"></video>')
+                            elif med['type'] in ('audio','voice'): f.write('<br><audio controls preload="none" src="'+url+'"></audio>')
+                        else: f.write(' <small>'+esc(med.get('export_file_status','metadata'))+'</small>')
+                        f.write('</p>')
+                    f.write('</article>\n')
+                f.write('</html>')
+        stem='ChatExport_'+safe_name(ctx['name'])[:45]+'_'+dt.datetime.now().strftime('%Y%m%d_%H%M%S')
+        ext,mime={0:('.md','text/markdown'),1:('.zip','application/zip'),2:('.zip','application/zip'),3:('.json','application/json'),4:('.txt','text/plain'),5:('.html','text/html')}[mode]
+        path=os.path.join(folder,stem+ext)
+        if mode==0: write_text(path,True)
+        elif mode==3: write_json(path)
+        elif mode==4: write_text(path,False)
+        elif mode==5: write_html(path)
+        else:
+            write_html(os.path.join(folder,'messages.html')); write_json(os.path.join(folder,'result.json'))
+            files=['messages.html','result.json','manifest.json','README.txt']
+            if mode==2:
+                write_text(os.path.join(folder,'ai.md'),True); write_text(os.path.join(folder,'messages.txt'),False); files+=['ai.md','messages.txt']
+            with open(os.path.join(folder,'manifest.json'),'w',encoding='utf-8') as f: json.dump(header,f,ensure_ascii=False,indent=2)
+            with open(os.path.join(folder,'README.txt'),'w',encoding='utf-8') as f: f.write('Chat Export + AI '+__version__+'\nUTC. Entity offsets use Telegram UTF-16 units.\nMedia statuses in result.json and manifest.json. Only accessible ordinary chat history.\n')
+            with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=3,allowZip64=True) as z:
+                for name in files: self._zip_entry(z,folder,name,False)
+                for r in rows():
+                    rel=r.get('media',{}).get('file')
+                    if rel: self._zip_entry(z,folder,rel,True)
+        self._check(); return path,mime
+
+    def _zip_entry(self,z,folder,rel,media):
+        self._check(); path=os.path.realpath(os.path.join(folder,rel))
+        if os.path.commonpath([path,os.path.realpath(folder)])!=os.path.realpath(folder) or not os.path.isfile(path): raise IOError('Отсутствует файл архива: '+rel)
+        zi=zipfile.ZipInfo.from_file(path,rel); zi.compress_type=zipfile.ZIP_STORED if media else zipfile.ZIP_DEFLATED
+        with open(path,'rb') as src,z.open(zi,'w',force_zip64=os.path.getsize(path)>=2**31) as out:
+            while True:
+                self._check(); b=src.read(1024*1024)
+                if not b: break
+                out.write(b)
+
+    def _publish(self,path,mime,db):
+        from org.telegram.messenger import ApplicationLoader
+        from android.os import Build,Environment
+        from android.content import ContentValues
+        app=ApplicationLoader.applicationContext; name=os.path.basename(path)
+        if num(Build.VERSION.SDK_INT)<29:
+            folder=os.path.join(txt(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath()),'ChatExports'); os.makedirs(folder,exist_ok=True)
+            copy_atomic(path,os.path.join(folder,name),self._stop,os.path.getsize(path)); return None
+        from android.provider import MediaStore
+        from android.net import Uri
+        from java import jint,jarray,jbyte
+        from java.lang import Integer
+        resolver=app.getContentResolver()
+        # Remove only a previous pending row created by this exact job.
+        pending=state(db,'pending_uri')
+        if pending:
+            old=Uri.parse(pending)
+            # Never delete a row which may have already been published during a crash.
+            cursor=resolver.query(old,jarray('Ljava/lang/String;')([MediaStore.MediaColumns.IS_PENDING]),None,None,None)
+            if cursor is not None:
+                try:
+                    if cursor.moveToFirst():
+                        if cursor.getInt(0)==1: resolver.delete(old,None,None)
+                        else:
+                            put(db,'pending_uri',''); put(db,'published_name',state(db,'pending_name',name)); db.commit(); return old
+                finally: cursor.close()
+            put(db,'pending_uri',''); db.commit()
+        def pending_value(values,n):
+            try: values.put(MediaStore.MediaColumns.IS_PENDING,Integer(jint(n)))
+            except TypeError:
+                # AOSP ContentValues.getAsInteger converts a decimal String; avoid ambiguous boxed overloads.
+                values.put(MediaStore.MediaColumns.IS_PENDING,str(n))
+        values=ContentValues(); values.put(MediaStore.MediaColumns.DISPLAY_NAME,name); values.put(MediaStore.MediaColumns.MIME_TYPE,mime); values.put(MediaStore.MediaColumns.RELATIVE_PATH,'Download/ChatExports/'); pending_value(values,1)
+        uri=resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+        if uri is None: raise IOError('MediaStore не создал файл')
+        try:
+            put(db,'pending_uri',txt(uri)); put(db,'pending_name',name); db.commit()
+            stream=resolver.openOutputStream(uri,'w')
+            if stream is None: raise IOError('MediaStore не открыл файл')
+            try:
+                with open(path,'rb') as src:
+                    while True:
+                        self._check(); data=src.read(256*1024)
+                        if not data: break
+                        stream.write(jarray(jbyte)(data))
+                stream.flush()
+            finally: stream.close()
+            self._check(); done=ContentValues(); pending_value(done,0)
+            if resolver.update(uri,done,None,None)!=1: raise IOError('Не удалось завершить публикацию MediaStore')
+        except Exception:
+            try: resolver.delete(uri,None,None); put(db,'pending_uri',''); db.commit()
+            except Exception: pass
+            raise
+        put(db,'pending_uri',''); put(db,'published_name',name); db.commit(); return uri
+
+    def _finish(self,count,counts,name,uri,mime,legacy=False):
+        saved=counts.get('saved',0); missing=sum(v for k,v in counts.items() if k in ('timeout','download_error','copy_error','retry_error','not_downloaded','unavailable','media_changed'))
+        msg='%d сообщений; %d вложений сохранено; %d не удалось получить.\n\nDownload/ChatExports/\n%s'%(count,saved,missing,name)
+        if legacy: msg+='\n\nВосстановленная копия v1: полнота исходной истории не проверялась.'
+        if counts: msg+='\n\n'+', '.join('%s: %d'%(k,v) for k,v in sorted(counts.items()))
+        def show():
+            try:
+                from ui.alert import AlertDialogBuilder
+                from android.content import Intent,ClipData
+                a=self._activity()
+                if not a: return
+                b=AlertDialogBuilder(a); b.set_title('Экспорт завершён'); b.set_message(msg); b.set_negative_button('Готово',lambda d,w:d.dismiss())
+                if uri is not None:
+                    def share(d,w):
+                        try:
+                            intent=Intent(Intent.ACTION_SEND); intent.setType(mime); intent.putExtra(Intent.EXTRA_STREAM,uri); intent.setClipData(ClipData.newRawUri('export',uri)); intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION); a.startActivity(Intent.createChooser(intent,'Поделиться экспортом'))
+                        except Exception as e: self._alert('Поделиться',txt(e))
+                    b.set_positive_button('Поделиться',share)
+                b.show()
+            except Exception: self.log(traceback.format_exc())
+        run_on_ui_thread(show)
+
+    def _legacy_jobs(self,ctx):
+        from org.telegram.messenger import ApplicationLoader
+        root=os.path.join(txt(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath()),'chat_export_ai'); prefix='a%d_d%d_'%(ctx['account'],ctx['dialog']); result=[]
+        if not os.path.isdir(root): return result
+        for name in sorted(os.listdir(root)):
+            p=os.path.join(root,name); dp=os.path.join(p,'checkpoint.sqlite')
+            if not name.startswith(prefix) or not os.path.isfile(dp): continue
+            db=sqlite3.connect(dp)
+            try:
+                n=db.execute('SELECT count(*) FROM messages').fetchone()[0]; complete=state(db,'finished')=='1'
+                outputs=[os.path.join(p,x) for x in os.listdir(p) if x.startswith('ChatExport_') and x.endswith(('.md','.zip')) and os.path.isfile(os.path.join(p,x))]
+                if n or outputs: result.append((p,n,complete,outputs))
+            finally: db.close()
+        return result
+
+    def _recover_legacy_menu(self,ctx):
+        jobs=self._legacy_jobs(ctx)
+        if not jobs: self._alert('Восстановление','Рабочие копии v1 не найдены в кэше приложения.'); return
+        self._choose('Старые копии v1 (только текущий чат)',[('%d сообщений; %s; %d файлов'%(n,'история завершена' if done else 'частичная история',len(outputs))) for p,n,done,outputs in jobs],lambda i:self._legacy_options(ctx,jobs[i]))
+
+    def _legacy_options(self,ctx,job):
+        self._choose('v1: проверьте, что слот аккаунта не менялся. История может быть неполной.',['Сохранить из старой базы в ZIP (без новых запросов)','Сохранить из старой базы в Markdown','Отмена'],lambda i:self._launch(lambda:self._recover_legacy(ctx,job,2 if i==0 else 0)) if i<2 else None)
+
+    def _recover_legacy(self,ctx,job,mode):
+        self._peer(ctx); old,n,complete,outputs=job
+        # Never alter the original checkpoint. Copy into a temporary private recovery directory.
+        folder=os.path.join(self._root(),self._prefix(ctx)+'legacy_'+hashlib.sha256(old.encode()).hexdigest()[:12]+'_'+str(int(time.time())))
+        os.makedirs(folder,exist_ok=False)
+        db=None; src=sqlite3.connect(os.path.join(old,'checkpoint.sqlite'))
+        try:
+            db=open_db(os.path.join(folder,'checkpoint.sqlite')); src.backup(db)
+        finally: src.close()
+        try:
+            # Old v1 metadata contains relative paths only. Copy only files referenced by DB.
+            for mid,raw in db.execute('SELECT id,meta FROM messages').fetchall():
+                self._check(); r=json.loads(raw)
+                if r.get('protected') or r.get('ttl_period'):
+                    db.execute('DELETE FROM messages WHERE id=?',(mid,)); continue
+                med=r.get('media',{}); rel=med.get('file')
+                if rel:
+                    p=os.path.realpath(os.path.join(old,rel)); valid=rel.startswith('media/') and os.path.commonpath([p,os.path.realpath(old)])==os.path.realpath(old) and os.path.isfile(p)
+                    if mode==2 and valid:
+                        dest=os.path.join(folder,'media',safe_name(os.path.basename(rel))); os.makedirs(os.path.dirname(dest),exist_ok=True); copy_atomic(p,dest,self._stop,os.path.getsize(p)); med['file']='media/'+os.path.basename(dest); med['export_file_status']='saved'
+                    else: med.pop('file',None); med['export_file_status']='metadata' if mode==0 else 'not_downloaded'
+                db.execute('UPDATE messages SET meta=? WHERE id=?',(compact(r),mid))
+            db.commit(); o={'ai_time':bool(self.get_setting('ai_time',True)),'ai_service':bool(self.get_setting('ai_service',False)),'legacy_recovery':True,'legacy_history_complete':complete,'legacy_filters_unknown':True}
+            path,mime=self._render(db,folder,ctx,[],mode,o); uri=self._publish(path,mime,db); self._finish(db.execute('SELECT count(*) FROM messages').fetchone()[0],self._counts(db),os.path.basename(path),uri,mime,legacy=True)
+        finally:
+            if db is not None: db.close()
+            shutil.rmtree(folder,ignore_errors=True)
